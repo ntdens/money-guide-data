@@ -17,6 +17,7 @@ Wiki content is CC BY-NC-SA 3.0; the plugin's README credits it.
 """
 
 import argparse
+import collections
 import datetime
 import html
 import html.parser
@@ -618,10 +619,7 @@ def wikitext_to_plain(text, variables, item_id_of=None):
 
 def strategies_for_page(wikitext, item_id_of=None):
     """{version or None: strategy text} for each guide box on a page."""
-    variables = {}
-    for start, end, inner in find_templates(wikitext, r"#vardefine:[^|}]*"):
-        name, pos, _ = template_params(inner)
-        variables[name.split(":", 1)[1].strip().lower()] = pos[0] if pos else ""
+    variables = vardefines(wikitext)
     boxes = find_templates(wikitext, r"Mmgtable(?: recurring)?")
     # On tabbed pages, prose after the last </tabber> is shared by every tab.
     last_tabber = wikitext.lower().rfind("</tabber>")
@@ -629,10 +627,7 @@ def strategies_for_page(wikitext, item_id_of=None):
     out = {}
     for i, (start, end, inner) in enumerate(boxes):
         _, _, named = template_params(inner)
-        box_vars = dict(variables)
-        for start2, end2, inner2 in find_templates(named.get("Define variables", ""), r"#vardefine:[^|}]*"):
-            name, pos, _ = template_params(inner2)
-            box_vars[name.split(":", 1)[1].strip().lower()] = pos[0] if pos else ""
+        box_vars = vardefines(named.get("Define variables", ""), dict(variables))
         # The box's own values ({{#var:kph}} in "assumes 25 kills per hour").
         for key, value in named.items():
             box_vars.setdefault(key.lower(), value if re.fullmatch(r"[\d.,]+", value or "") else "")
@@ -769,10 +764,6 @@ GE_PRICES_PAGE = "Module:GEPrices/data.json"
 SEP = "¦"  # the bucket stores a template's "|" as a broken bar
 
 
-OVERLOAD_PARTS = ("Extreme attack (3)", "Extreme strength (3)", "Extreme defence (3)", "Extreme magic (3)",
-                  "Extreme ranging (3)", "Extreme necromancy (3)", "Clean torstol")
-
-
 class Unsupported(Exception):
     pass
 
@@ -843,7 +834,7 @@ class Choice:
 
 # Templates Calc prices itself; the expander leaves them in place (with their arguments
 # expanded) and expands every other template into its source.
-CALC_TEMPLATES = {"gep", "getotal", "getotalqty", "potioncost", "max", "cvexpr", "spellcost", "ovlcost",
+CALC_TEMPLATES = {"gep", "getotal", "getotalqty", "potioncost", "max", "cvexpr",
                   "average drop value", "cvp", "calcvalue", "matcost", "mcp"}
 
 
@@ -940,11 +931,10 @@ class Wiki:
         short names -> component names, disassembly data by item name, GE trade volumes and
         buy limits by item name; volumes and limits only pick which items count)."""
         if self._invention is None:
-            comps = lua_table(wiki_page("Module:Component costs/data", self.cache_dir, "component_costs.json"))
-            mats = lua_table(wiki_page("Module:Disassemble/mats", self.cache_dir, "disassemble_mats.json"))
+            definitions = lua_table(wiki_page("Module:Component costs/data", self.cache_dir, "component_costs.json"))
+            short_names = lua_table(wiki_page("Module:Disassemble/mats", self.cache_dir, "disassemble_mats.json"))
             rows = {}
-            fields = ["page_name", "recurring_cost", "json"]
-            for row in bucket_all("disassembly", fields, self.cache_dir):
+            for row in bucket_all("disassembly", ["page_name", "recurring_cost", "json"], self.cache_dir):
                 try:
                     d = json.loads(row.get("json") or "{}")
                 except ValueError:
@@ -954,19 +944,15 @@ class Wiki:
                     rows.setdefault(d["name"], d)
             volumes = json.loads(wiki_page("Module:GEVolumes/data.json", self.cache_dir, "gevolumes.json"))
             limits = json.loads(wiki_page("Module:GELimits/data.json", self.cache_dir, "gelimits.json"))
-            self._invention = (comps, mats, rows, volumes, limits)
+            self._invention = (definitions, short_names, rows, volumes, limits)
         return self._invention
 
     def template_source(self, name):
+        """A template page's wikitext (following redirects), or None if there's no such page."""
         title = "Template:" + name.strip().replace("_", " ")
         if title not in self.sources:
-            url = WIKI_API + "?" + urllib.parse.urlencode({
-                "action": "query", "prop": "revisions", "rvprop": "content", "rvslots": "main",
-                "titles": title, "redirects": "1", "format": "json", "formatversion": "2"})
-            safe = re.sub(r"[^\w]+", "_", title.lower())
-            page = json.loads(fetch(url, self.cache_dir, "%s.json" % safe))["query"]["pages"][0]
-            self.sources[title] = (page["revisions"][0]["slots"]["main"]["content"]
-                                   if "revisions" in page else None)
+            self.sources[title] = wiki_page(title, self.cache_dir, safe_name(title) + ".json",
+                                            redirects=True, missing_ok=True)
         return self.sources[title]
 
     def drops(self, mob):
@@ -979,8 +965,8 @@ class Wiki:
                 query = "bucket('dropsline').select('drop_json').where('%s','%s').limit(500).run()" % (
                     field, value.replace("\\", "\\\\").replace("'", "\\'"))
                 url = WIKI_API + "?" + urllib.parse.urlencode({"action": "bucket", "query": query, "format": "json"})
-                safe = re.sub(r"[^\w]+", "_", ("drops_%s_%s" % (field, value)).lower())
-                rows = json.loads(fetch(url, self.cache_dir, safe + ".json")).get("bucket") or []
+                cache_name = safe_name("drops_%s_%s" % (field, value)) + ".json"
+                rows = json.loads(fetch(url, self.cache_dir, cache_name)).get("bucket") or []
                 if rows or root == mob:
                     break
             self.drop_rows[mob] = rows
@@ -1004,57 +990,74 @@ class Wiki:
             return self._nodes(nodes, params, variables, depth)
 
         if kind == "param":
-            name = ex(parts[0]).strip()
-            if name in params:
-                return params[name]
-            if len(parts) > 1:
-                return "|".join(ex(p) for p in parts[1:])
-            raise Unsupported("parameter " + name)
-
+            return self._param(parts, params, ex)
         head = ex(parts[0])
         fname, colon, first = head.partition(":")
-        fname = fname.strip().lower()
-        if colon and fname.startswith("#"):
-            if fname == "#vardefine":
-                variables[first.strip().lower()] = ex(parts[1]).strip() if len(parts) > 1 else ""
-                return ""
-            if fname == "#var":
-                key = first.strip().lower()
-                if key in variables:
-                    return variables[key]
-                return ex(parts[1]).strip() if len(parts) > 1 else ""
-            if fname in ("#if", "#ifeq"):
-                if "{" in first:
-                    raise Unsupported("#if on a computed value")
-                if fname == "#if":
-                    yes, branches = first.strip() != "", parts[1:]
-                else:
-                    yes = len(parts) > 1 and first.strip() == ex(parts[1]).strip()
-                    branches = parts[2:]
-                if yes:
-                    return ex(branches[0]).strip() if branches else ""
-                return ex(branches[1]).strip() if len(branches) > 1 else ""
-            if fname == "#switch":
-                key, fall, default = first.strip(), False, None
-                for p in parts[1:]:
-                    left, right = split_assignment(p)
-                    if left is None:
-                        label = ex(right).strip()
-                        if label == key:
-                            fall = True
-                        default = right
-                        continue
-                    label = ex(left).strip()
-                    if fall or label == key:
-                        return ex(right).strip()
-                    if label == "#default":
-                        default = right
-                return ex(default).strip() if default is not None else ""
-            if fname == "#expr":
-                return "{{#expr:%s}}" % first
-            raise Unsupported(fname)
+        if colon and fname.strip().startswith("#"):
+            return self._parser_function(fname.strip().lower(), first, parts, variables, ex)
+        return self._call_template(head.strip().replace("_", " "), parts, variables, depth, ex)
 
-        name = head.strip().replace("_", " ")
+    @staticmethod
+    def _param(parts, params, ex):
+        """{{{name|default}}}"""
+        name = ex(parts[0]).strip()
+        if name in params:
+            return params[name]
+        if len(parts) > 1:
+            return "|".join(ex(p) for p in parts[1:])
+        raise Unsupported("parameter " + name)
+
+    def _parser_function(self, fname, first, parts, variables, ex):
+        """{{#name:first|...}}. Branches are only expanded when taken (a #vardefine in the
+        branch not taken mustn't run)."""
+        if fname == "#vardefine":
+            variables[first.strip().lower()] = ex(parts[1]).strip() if len(parts) > 1 else ""
+            return ""
+        if fname == "#var":
+            key = first.strip().lower()
+            if key in variables:
+                return variables[key]
+            return ex(parts[1]).strip() if len(parts) > 1 else ""
+        if fname in ("#if", "#ifeq"):
+            if "{" in first:
+                raise Unsupported("#if on a computed value")
+            if fname == "#if":
+                yes, branches = first.strip() != "", parts[1:]
+            else:
+                yes = len(parts) > 1 and first.strip() == ex(parts[1]).strip()
+                branches = parts[2:]
+            if yes:
+                return ex(branches[0]).strip() if branches else ""
+            return ex(branches[1]).strip() if len(branches) > 1 else ""
+        if fname == "#switch":
+            return self._switch(first.strip(), parts[1:], ex)
+        if fname == "#expr":
+            return "{{#expr:%s}}" % first  # Calc works it out
+        raise Unsupported(fname)
+
+    @staticmethod
+    def _switch(key, cases, ex):
+        """MediaWiki's #switch: the first case whose label is the key (a bare label falls
+        through to the next case's value); else "#default = ...", or a bare last parameter."""
+        fall, default = False, None
+        for n, case in enumerate(cases):
+            left, right = split_assignment(case)
+            if left is None:
+                if n == len(cases) - 1:
+                    default = right
+                elif ex(right).strip() == key:
+                    fall = True
+                continue
+            label = ex(left).strip()
+            if fall or label == key:
+                return ex(right).strip()
+            if label == "#default":
+                default = right
+        return ex(default).strip() if default is not None else ""
+
+    def _call_template(self, name, parts, variables, depth, ex):
+        """{{Name|args}}: left in place for Calc when it's one Calc prices itself, else its
+        source expanded with the arguments."""
         lname = name.lower()
         if lname in CALC_TEMPLATES:
             return "{{" + "|".join([name] + [ex(p) for p in parts[1:]]) + "}}"
@@ -1068,7 +1071,7 @@ class Wiki:
                 args[str(position)] = ex(p)
             else:
                 args[ex(left).strip()] = ex(right).strip()
-        source = self.template_source(name) if not lname.startswith("#") else None
+        source = self.template_source(name)
         if source is None:
             raise Unsupported("template " + lname)
         try:
@@ -1177,27 +1180,313 @@ def template_parts(text):
     return name, positional, named
 
 
+def tokenize(text):
+    """A formula in the bucket's syntax -> tokens: numbers, + - * / ( ), "round", and whole
+    templates ({GEP¦x}, nested braces and all)."""
+    tokens, i = [], 0
+    while i < len(text):
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "{":
+            end = matching_single_brace(text, i)
+            if end < 0:
+                raise Unsupported("unbalanced braces")
+            tokens.append(text[i:end + 1])
+            i = end + 1
+        elif ch in "+-*/()":
+            tokens.append(ch)
+            i += 1
+        elif text.startswith("round", i):
+            tokens.append("round")  # #expr's "x round n": the rounding doesn't matter here
+            i += len("round")
+        else:
+            m = re.match(r"[\d.,]+", text[i:])
+            if not m:
+                raise Unsupported("text: %r" % text[i:i + 30])
+            tokens.append(m.group(0).replace(",", ""))
+            i += m.end()
+    if not tokens:
+        raise Unsupported("empty")
+    return tokens
+
+
+def stored_number(formula):
+    """A stored formula that's only a number ("1,200"), as a float; else None."""
+    if formula and re.fullmatch(r"\s*-?[\d.,]+\s*", formula):
+        return float(formula.replace(",", ""))
+    return None
+
+
 class Calc:
-    """Turns calcvalue formulas into Linear recipes."""
+    """Turns the wiki's price formulas into Linear recipes of live GE prices."""
 
     def __init__(self, ge_ids, potions, wiki=None):
         self.ge_ids, self.potions, self.wiki = ge_ids, potions, wiki
         Linear.choices = {}
+        self.templates = {
+            "cvp": self._calculated_value, "calcvalue": self._calculated_value,
+            "matcost": self._component, "mcp": self._component,
+            "average drop value": self._average_drop_template,
+            "getotalqty": self._ge_total_qty, "getotal": self._ge_total, "gep": self._ge_price,
+            "potioncost": self._potion_cost, "max": self._max, "cvexpr": self._cvexpr,
+        }
+
+    # -- prices ------------------------------------------------------------------------
+
+    def price(self, name, lenient=False):
+        """An item's live GE price as a Linear. An item with no GE id raises, so a formula
+        that names one isn't silently too low; lenient: count it as 0 instead, as the wiki's
+        drop table and potion modules do."""
+        gid = self.ge_ids.get(norm(name))
+        if gid:
+            return Linear(0, {gid: 1.0})
+        if lenient:
+            return Linear(0)
+        raise Unsupported("no GE id for " + name.strip())
+
+    def wikitext(self, text, variables=None):
+        """A formula as written on a page ({{GEP|x}}, any template) -> Linear."""
+        if not self.wiki:
+            raise Unsupported("no wiki access")
+        return self.evaluate(to_calc(self.wiki.expand(text, variables)))
+
+    def evaluate(self, text):
+        """Arithmetic over numbers and templates: '({GEP¦A} - {GEP¦B}) / 100'."""
+        tokens = tokenize(text)
+        pos = 0
+
+        def peek():
+            return tokens[pos] if pos < len(tokens) else None
+
+        def take():
+            nonlocal pos
+            pos += 1
+            return tokens[pos - 1]
+
+        def expr():
+            total = term()
+            while peek() in ("+", "-"):
+                total = self.arith(total, take(), term())
+            return total
+
+        def term():
+            total = factor()
+            while peek() in ("*", "/"):
+                total = self.arith(total, take(), factor())
+            return total
+
+        def factor():
+            tok = take() if peek() is not None else None
+            if tok == "-":
+                return factor().times(-1)
+            if tok == "(":
+                inner = expr()
+                if peek() != ")":
+                    raise Unsupported("unbalanced parentheses")
+                take()
+                return inner
+            if tok and tok.startswith("{"):
+                return self.template(tok)
+            if tok and re.fullmatch(r"\d*\.?\d+", tok):
+                return Linear(float(tok))
+            raise Unsupported("expected a value, got %r" % tok)
+
+        result = expr()
+        if peek() == "round":
+            take()
+            factor()
+        if peek() is not None:
+            raise Unsupported("trailing %r" % peek())
+        return result
+
+    def arith(self, a, op, b):
+        if op == "+":
+            return a.plus(b)
+        if op == "-":
+            return a.plus(b, -1)
+        if op == "*":
+            if b.is_const():
+                return a.times(b.const)
+            if a.is_const():
+                return b.times(a.const)
+        if op == "/" and b.is_const() and b.const:
+            return a.times(1 / b.const)
+        raise Unsupported("operator " + op)
+
+    # -- templates ---------------------------------------------------------------------
+
+    def template(self, text):
+        """One template in the bucket's syntax: a Calc template from self.templates, or any
+        other template expanded from its source and priced (Template:RDTValue, ...)."""
+        raw = text.strip()[1:-1]
+        if raw.lower().startswith("#expr:"):
+            return self.evaluate(raw[len("#expr:"):])
+        name, pos, named = template_parts(text)
+        pos = [p for p in pos if p.strip() != ""]
+        handler = self.templates.get(name)
+        if handler:
+            return handler(name, pos, named)
+        if name not in CALC_TEMPLATES and self.wiki:
+            return self.wikitext(to_wikitext(text))
+        raise Unsupported("template " + name)
+
+    def _calculated_value(self, name, pos, named):
+        """{{CVP|item|mult}}: the item's stored formula (Module:Calcvalue). A stored number
+        is one an editor set for an item with no formula, so it's used as it is."""
+        if not pos:
+            raise Unsupported(name + " without an item")
+        formula = self.wiki and self.wiki.calculated_values.get(norm(pos[0].strip()))
+        if not formula:
+            raise Unsupported("no calculated value for " + pos[0].strip())
+        mult = number_expr(pos[1].strip().lstrip("xX*")) if len(pos) > 1 else 1.0
+        number = stored_number(formula)
+        recipe = Linear(number) if number is not None else self.wikitext(formula)
+        return recipe.times(mult)
+
+    def _component(self, name, pos, named):
+        """{{Matcost|Simple parts|raw}}, {{MCP|Clear parts|5}}: invention components."""
+        if not pos:
+            raise Unsupported(name + " without a component")
+        mult = number_expr(pos[1]) if name == "mcp" and len(pos) > 1 else 1.0
+        return Linear(comps={self.component(pos[0]): mult})
+
+    def _average_drop_template(self, name, pos, named):
+        return self.average_drop(named.get("mob") or (pos[0] if pos else ""), named)
+
+    def _ge_total_qty(self, name, pos, named):
+        """{{GETotalqty|name1=A|qty1=2|name2=B}}"""
+        if any(k.startswith("mat") for k in named):
+            raise Unsupported("materials")
+        total, i = Linear(0), 1
+        while "name%d" % i in named:
+            qty = named.get("qty%d" % i, "1")
+            total = total.plus(self.price(named["name%d" % i]).times(number_expr(qty) if qty.strip() else 1))
+            i += 1
+        return total
+
+    def _ge_total(self, name, pos, named):
+        """{{GETotal|A|B|...}}"""
+        total = Linear(0)
+        for p in pos:
+            total = total.plus(self.price(p.strip()))
+        return total
+
+    def _ge_price(self, name, pos, named):
+        """{{GEP|item|mult}}"""
+        if not pos:
+            raise Unsupported("GEP without an item")
+        mult = number_expr(pos[1]) if len(pos) > 1 else 1.0
+        return self.price(pos[0].strip()).times(mult)
+
+    def _potion_cost(self, name, pos, named):
+        """{{potioncost|Elder overload|num}}: Module:Potion price's recipe."""
+        if not pos:
+            raise Unsupported("potioncost without a potion")
+        num = number_expr(pos[1]) if len(pos) > 1 else 1.0
+        key = re.sub(r"\(\d\)", "", pos[0].lower().replace("potion", "")).replace("_", " ").strip()
+        return self.potion(key).times(num)
+
+    def _max(self, name, pos, named):
+        """{{Max|0|x}}: only a floor at 0 can stay a live recipe."""
+        if len(pos) != 2:
+            raise Unsupported("max other than max(0, x)")
+        low = self.evaluate(pos[0])
+        if not low.is_const() or low.const != 0:
+            raise Unsupported("max other than max(0, x)")
+        inner = self.evaluate(pos[1])
+        return Linear(inner.const, inner.terms, zero_floor=True, comps=inner.comps)
+
+    def _cvexpr(self, name, pos, named):
+        """{{CVexpr|a|op|b}} or {{CVexpr|op=+|a|b|...}}"""
+        op = named.get("op", "").strip()
+        if op == "+":
+            total = Linear(0)
+            for p in pos:
+                total = total.plus(self.evaluate(p))
+            return total
+        if op:
+            a, b = pos[0], pos[1]
+        else:
+            if len(pos) != 3:
+                raise Unsupported("cvexpr shape")
+            a, op, b = pos[0], pos[1].strip(), pos[2]
+        return self.arith(self.evaluate(a), op, self.evaluate(b))
+
+    # -- drop tables -------------------------------------------------------------------
+
+    def average_drop(self, mob, named):
+        """Module:Average drop value: the sum over a drop table of price x average quantity
+        x rarity x rolls. Items the table marks as GE-priced get live prices (0 when not on
+        the GE, as the module does); others its stored value (their alchemy value)."""
+        mob = mob.strip()
+        if not mob or any(k in named for k in ("category", "exclude", "alch")):
+            raise Unsupported("average drop value options")
+        rows = self.wiki.drops(mob) if self.wiki else []
+        if not rows:
+            raise Unsupported("no drops for " + mob)
+        total = Linear(0)
+        for row in rows:
+            d = json.loads(row.get("drop_json") or "{}")
+            item = d.get("Dropped item") or d.get("Dropped item from RDT")
+            if not item:
+                continue
+            amount = average_quantity(d.get("Drop Quantity")) * drop_chance(d.get("Rarity")) * float(d.get("Rolls") or 1)
+            if not amount:
+                continue
+            if item.lower() == "coins":
+                price = Linear(1)
+            elif d.get("Drop GEMW"):
+                price = self.price(re.sub(r"\s+", " ", item.replace("#", " ")), lenient=True)
+            else:
+                price = Linear(float(d.get("Drop Value") or 0))
+            total = total.plus(price.times(amount))
+        return total
+
+    # -- potions -----------------------------------------------------------------------
+
+    def potion(self, key, depth=0):
+        """Module:Potion price with no options set (no scroll, well, outfit or amulet)."""
+        data = self.potions.get(key)
+        if not data or depth > 10:
+            raise Unsupported("potion " + key)
+        total = Linear(0)
+        for i in range(1, len(data["ingredients"]) + 1):
+            ing = data["ingredients"][i]
+            if isinstance(ing, str):
+                total = total.plus(self.price(ing, lenient=True))
+                continue
+            qty = ing.get("qty", 1)
+            if "val" in ing:
+                part = Linear(ing["val"])
+            elif ing.get("r"):
+                part = self.potion(ing[1], depth + 1)
+            else:
+                part = self.price(ing[1], lenient=True)
+            total = total.plus(part.times(qty))
+        container = {"powerburst": "Powerburst vial", "bomb": "Bomb vial", "crystal": "Crystal flask"}.get(data.get("type"))
+        if container:
+            total = total.plus(self.price(container, lenient=True))
+        elif data.get("type") == "combination" and data.get("basepot"):
+            total = total.plus(self.potion(data["basepot"], depth + 1))
+        return total
+
+    # -- invention components ----------------------------------------------------------
 
     def component(self, arg):
         """An invention component (Module:Component costs): its name, with its Choice in
         Linear.choices. Raises Unsupported when no option can be priced live."""
-        comps, mats, rows, volumes, limits = self.wiki.invention() if self.wiki else ({}, {}, {}, {}, {})
+        definitions, short_names, rows, volumes, limits = self.wiki.invention() if self.wiki else ({}, {}, {}, {}, {})
         key = arg.strip().lower()
-        name = mats.get(key) or next((n for n in comps if n.lower() == key), None)
-        if not name or name not in comps:
+        name = short_names.get(key) or next((n for n in definitions if n.lower() == key), None)
+        if not name or name not in definitions:
             raise Unsupported("component " + arg.strip())
         if name in Linear.choices:
             if Linear.choices[name] is None:
                 raise Unsupported("component " + name)
             return name
         Linear.choices[name] = None  # (a loop through its own options stops here)
-        data = comps[name]
+        data = definitions[name]
         if name == "Junk":
             choice = Choice("min", [(Linear(1), 1)])
         elif name == "Refined components":
@@ -1252,268 +1541,46 @@ class Calc:
 
     def item_cost(self, item, d):
         """An item to disassemble, priced live: its recurring cost, its stored formula, a
-        GE price, or for an augmented item without a formula its item plus an augmentor."""
+        GE price, or for an augmented item without a formula its item plus an augmentor.
+        Unlike {{CVP}}, a stored number here is the wiki's saved guide price (the bucket's
+        calcvalue), so it isn't used."""
         if d.get("recurring_cost"):
             return self.wikitext(str(d["recurring_cost"]))
         if d.get("calcvalue") is not None:
             formula = self.wiki.calculated_values.get(norm(item)) if self.wiki else None
-            if formula and not re.fullmatch(r"\s*-?[\d.,]+\s*", formula):
+            if formula and stored_number(formula) is None:
                 return self.wikitext(formula)
             base = re.sub(r"(?i)^augmented\s+", "", item)
             if base != item and self.ge_ids.get(norm(base)):
                 return self.price(base).plus(self.price("Augmentor"))
-            raise Unsupported("stored value only")  # a number the wiki saved: a guide price
-        if d.get("base_cost_method") == "gemw" and self.ge_ids.get(norm(item)):
+            raise Unsupported("stored value only")
+        if d.get("base_cost_method") == "gemw":
             return self.price(item)
         raise Unsupported("not priced from the GE")
 
-    def wikitext(self, text, variables=None):
-        """A formula as written on a page ({{GEP|x}}, any template) -> Linear."""
-        if not self.wiki:
-            raise Unsupported("no wiki access")
-        return self.evaluate(to_calc(self.wiki.expand(text, variables)))
 
-    def price(self, name):
-        gid = self.ge_ids.get(norm(name))
-        # The wiki's modules count an item with no GE price as 0.
-        return Linear(0, {gid: 1.0}) if gid else Linear(0)
+def average_quantity(text):
+    """A drop's average quantity: "1", "2–5" (the mean), or groups "10,20" (their mean). As
+    Module:Average drop value reads it; an unreadable group counts as 0."""
+    qtys = []
+    for group in re.split(r"\s*,\s*", str(text or "").replace(" (noted)", "")):
+        ends = re.split(r"\s*[–-]\s*", group)
+        try:
+            qtys.append(sum(float(x) for x in ends) / len(ends))
+        except ValueError:
+            qtys.append(0.0)
+    return sum(qtys) / len(qtys) if qtys else 0.0
 
-    def evaluate(self, text):
-        """Arithmetic over numbers and templates: '({GEP¦A} - {GEP¦B}) / 100'."""
-        tokens, i = [], 0
-        while i < len(text):
-            ch = text[i]
-            if ch.isspace():
-                i += 1
-            elif ch == "{":
-                end = matching_single_brace(text, i)
-                if end < 0:
-                    raise Unsupported("unbalanced braces")
-                tokens.append(text[i:end + 1])
-                i = end + 1
-            elif ch in "+-*/()":
-                tokens.append(ch)
-                i += 1
-            elif text.startswith("round", i):
-                tokens.append("round")  # #expr's "x round n": the rounding doesn't matter here
-                i += len("round")
-            else:
-                m = re.match(r"[\d.,]+", text[i:])
-                if not m:
-                    raise Unsupported("text: %r" % text[i:i + 30])
-                tokens.append(m.group(0).replace(",", ""))
-                i += m.end()
-        if not tokens:
-            raise Unsupported("empty")
-        pos = [0]
 
-        def peek():
-            return tokens[pos[0]] if pos[0] < len(tokens) else None
-
-        def take():
-            pos[0] += 1
-            return tokens[pos[0] - 1]
-
-        def expr():
-            total = term()
-            while peek() in ("+", "-"):
-                total = self.arith(total, take(), term())
-            return total
-
-        def term():
-            total = factor()
-            while peek() in ("*", "/"):
-                total = self.arith(total, take(), factor())
-            return total
-
-        def factor():
-            tok = take() if peek() is not None else None
-            if tok == "-":
-                return factor().times(-1)
-            if tok == "(":
-                inner = expr()
-                if peek() != ")":
-                    raise Unsupported("unbalanced parentheses")
-                take()
-                return inner
-            if tok and tok.startswith("{"):
-                return self.template(tok)
-            if tok and re.fullmatch(r"\d*\.?\d+", tok):
-                return Linear(float(tok))
-            raise Unsupported("expected a value, got %r" % tok)
-
-        result = expr()
-        if peek() == "round":
-            take()
-            factor()
-        if peek() is not None:
-            raise Unsupported("trailing %r" % peek())
-        return result
-
-    def template(self, text):
-        raw = text.strip()[1:-1]
-        if raw.lower().startswith("#expr:"):
-            return self.evaluate(raw[len("#expr:"):])
-        name, pos, named = template_parts(text)
-        pos = [p for p in pos if p.strip() != ""]
-        if name in ("cvp", "calcvalue") and pos:
-            # An item's stored formula (Module:Calcvalue), times an optional multiplier.
-            formula = self.wiki and self.wiki.calculated_values.get(norm(pos[0].strip()))
-            if not formula:
-                raise Unsupported("no calculated value for " + pos[0].strip())
-            mult = number_expr(pos[1].strip().lstrip("xX*")) if len(pos) > 1 else 1.0
-            if re.fullmatch(r"\s*-?[\d.,]+\s*", formula):
-                return Linear(float(formula.replace(",", ""))).times(mult)  # a number an editor set
-            return self.wikitext(formula).times(mult)
-        if name in ("matcost", "mcp") and pos:
-            # {{Matcost|Simple parts|raw}}, {{MCP|Clear parts|5}}: invention components.
-            mult = number_expr(pos[1]) if name == "mcp" and len(pos) > 1 else 1.0
-            return Linear(comps={self.component(pos[0]): mult})
-        if name == "average drop value":
-            return self.average_drop(named.get("mob") or (pos[0] if pos else ""), named)
-        if name == "spellcost":
-            # {{SpellCost|Fire=5|Blood=2}}: the runes a cast uses.
-            total = Linear(0)
-            for rune, count in named.items():
-                gid = self.ge_ids.get(norm(rune.strip() + " rune"))
-                if not gid:
-                    raise Unsupported("rune " + rune)
-                total = total.plus(Linear(0, {gid: number_expr(count)}))
-            return total
-        if name == "ovlcost":
-            # Template:Ovlcost: an overload's ingredients, times doses/3 (default 4/3).
-            total = Linear(0)
-            for part in OVERLOAD_PARTS:
-                total = total.plus(self.price(part))
-            return total.times(number_expr(pos[0]) if pos else 4 / 3)
-        if name == "getotalqty":
-            if any(k.startswith("mat") for k in named):
-                raise Unsupported("materials")
-            total, i = Linear(0), 1
-            while "name%d" % i in named:
-                qty = named.get("qty%d" % i, "1")
-                total = total.plus(self.price(named["name%d" % i]).times(number_expr(qty) if qty.strip() else 1))
-                i += 1
-            return total
-        if name == "getotal":
-            total = Linear(0)
-            for p in pos:
-                total = total.plus(self.price(p.strip()))
-            return total
-        if name == "gep":
-            mult = number_expr(pos[1]) if len(pos) > 1 else 1.0
-            return self.price(pos[0].strip()).times(mult)
-        if name == "potioncost":
-            num = number_expr(pos[1]) if len(pos) > 1 else 1.0
-            key = re.sub(r"\(\d\)", "", pos[0].lower().replace("potion", "")).replace("_", " ").strip()
-            return self.potion(key).times(num)
-        if name == "max":
-            if len(pos) != 2 or not self.evaluate(pos[0]).is_const() or self.evaluate(pos[0]).const != 0:
-                raise Unsupported("max other than max(0, x)")
-            inner = self.evaluate(pos[1])
-            return Linear(inner.const, inner.terms, zero_floor=True)
-        if name == "cvexpr":
-            op = named.get("op", "").strip()
-            if op == "+":
-                total = Linear(0)
-                for p in pos:
-                    total = total.plus(self.evaluate(p))
-                return total
-            if op:
-                a, b = pos[0], pos[1]
-            else:
-                if len(pos) != 3:
-                    raise Unsupported("cvexpr shape")
-                a, op, b = pos[0], pos[1].strip(), pos[2]
-            return self.arith(self.evaluate(a), op, self.evaluate(b))
-        if name not in CALC_TEMPLATES and self.wiki:
-            # Any other template (Template:RDTValue, ...): expand its source and price that.
-            return self.wikitext(to_wikitext(text))
-        raise Unsupported("template " + name)
-
-    def average_drop(self, mob, named):
-        """Module:Average drop value: the sum over a drop table of price x average quantity
-        x rarity x rolls. Items the table marks as GE-priced get live prices (0 when not on
-        the GE, as the module does); others its stored value (their alchemy value)."""
-        mob = mob.strip()
-        if not mob or any(k in named for k in ("category", "exclude", "alch")):
-            raise Unsupported("average drop value options")
-        rows = self.wiki.drops(mob) if self.wiki else []
-        if not rows:
-            raise Unsupported("no drops for " + mob)
-        total = Linear(0)
-        for row in rows:
-            d = json.loads(row.get("drop_json") or "{}")
-            item = d.get("Dropped item") or d.get("Dropped item from RDT")
-            if not item:
-                continue
-            qtys = []
-            for group in re.split(r"\s*,\s*", str(d.get("Drop Quantity") or "").replace(" (noted)", "")):
-                ends = re.split(r"\s*[–-]\s*", group)
-                try:
-                    qtys.append(sum(float(x) for x in ends) / len(ends))
-                except ValueError:
-                    qtys.append(0.0)  # the module counts an unreadable quantity as 0
-            rarity = str(d.get("Rarity") or "")
-            try:
-                chance = 1.0 if rarity.lower() == "always" else number_expr(rarity.replace(",", ""))
-            except Unsupported:
-                chance = 0.0  # "Rare" and other estimates count as 0 in the module too
-            amount = (sum(qtys) / len(qtys) if qtys else 0) * chance * float(d.get("Rolls") or 1)
-            if not amount:
-                continue
-            if item.lower() == "coins":
-                price = Linear(1)
-            elif d.get("Drop GEMW"):
-                price = self.price(re.sub(r"\s+", " ", item.replace("#", " ")))
-            else:
-                price = Linear(float(d.get("Drop Value") or 0))
-            total = total.plus(price.times(amount))
-        return total
-
-    def arith(self, a, op, b):
-        if op == "+":
-            return a.plus(b)
-        if op == "-":
-            return a.plus(b, -1)
-        if op == "*":
-            if b.is_const():
-                return a.times(b.const)
-            if a.is_const():
-                return b.times(a.const)
-        if op == "/" and b.is_const() and b.const:
-            return a.times(1 / b.const)
-        raise Unsupported("operator " + op)
-
-    def potion(self, key, depth=0):
-        data = self.potions.get(key)
-        if not data or depth > 10:
-            raise Unsupported("potion " + key)
-        total = Linear(0)
-        for i in range(1, len(data["ingredients"]) + 1):
-            ing = data["ingredients"][i]
-            if isinstance(ing, str):
-                total = total.plus(self.price(ing))
-                continue
-            qty = ing.get("qty", 1)
-            if "val" in ing:
-                part = Linear(ing["val"])
-            elif ing.get("r"):
-                part = self.potion(ing[1], depth + 1)
-            else:
-                part = self.price(ing[1])
-            total = total.plus(part.times(qty))
-        # Module:Potion price with no options set (no scroll, well, outfit or amulet).
-        kind = data.get("type")
-        if kind == "powerburst":
-            total = total.plus(self.price("Powerburst vial"))
-        elif kind == "bomb":
-            total = total.plus(self.price("Bomb vial"))
-        elif kind == "crystal":
-            total = total.plus(self.price("Crystal flask"))
-        elif kind == "combination" and data.get("basepot"):
-            total = total.plus(self.potion(data["basepot"], depth + 1))
-        return total
+def drop_chance(rarity):
+    """"Always" -> 1, "1/128" -> 0.0078...; estimates like "Rare" count as 0, as in the module."""
+    rarity = str(rarity or "")
+    if rarity.lower() == "always":
+        return 1.0
+    try:
+        return number_expr(rarity.replace(",", ""))
+    except Unsupported:
+        return 0.0
 
 
 # Entries priced "value" carry a number the guide's author set, but the number is often the
@@ -1523,15 +1590,22 @@ class Calc:
 # (templates expanded, drop tables summed) become recipes; anything else is left unpriced.
 FIXED_VALUE_TEMPLATES = {"alch", "store price"}
 
+ValueOption = collections.namedtuple("ValueOption", "kind recipe fixed estimate reason")
+
+
+def vardefines(text, into=None):
+    """The #vardefine values in some wikitext, by lower-case name (added to `into`)."""
+    variables = {} if into is None else into
+    for _, _, inner in find_templates(text, r"#vardefine:[^|}]*"):
+        name, pos, _ = template_params(inner)
+        variables[name.split(":", 1)[1].strip().lower()] = pos[0] if pos else ""
+    return variables
+
 
 def value_formulas(wikitext):
     """({(side, name): [formula]}, variables) from each guide box's value parameters, as
     wikitext without comments, with the page's #vardefine values. side: "input"/"output"."""
     text = re.sub(r"<!--.*?-->", "", wikitext, flags=re.S)
-    variables = {}
-    for _, _, inner in find_templates(text, r"#vardefine:[^|}]*"):
-        name, pos, _ = template_params(inner)
-        variables[name.split(":", 1)[1].strip().lower()] = pos[0] if pos else ""
     out = {}
     for _, _, inner in find_templates(text, r"Mmgtable(?: recurring)?"):
         params = {k.lower(): v for k, v in template_params(inner)[2].items()}
@@ -1539,14 +1613,14 @@ def value_formulas(wikitext):
             m = re.fullmatch(r"(input|output)\d+", key)
             if m and key + "value" in params:
                 out.setdefault((m.group(1), norm(name)), []).append(params[key + "value"].strip())
-    return out, variables
+    return out, vardefines(text)
 
 
 def author_value(formulas, variables, wiki_value, calc, guide_prices):
     """(kind, recipe or None, fixed value or None, why unpriced) for a "value" entry. A
     page's tabs can give one item different formulas; the one whose guide-price estimate is
     nearest the wiki's number is this entry's (the estimate only picks; it's never written)."""
-    options = []  # (kind, recipe, fixed value, estimate or None, reason)
+    options = []
     for f in formulas or ():
         templates = {t.strip().lower() for t in re.findall(r"\{\{\s*([^|{}]+)", f)}
         if templates <= FIXED_VALUE_TEMPLATES:
@@ -1554,32 +1628,30 @@ def author_value(formulas, variables, wiki_value, calc, guide_prices):
                 estimate = number_expr(f) if not templates else wiki_value
             except Unsupported:
                 estimate = None
-            options.append(("fixed", None, wiki_value, estimate, None))
+            options.append(ValueOption("fixed", None, wiki_value, estimate, None))
             continue
         try:
             recipe = calc.wikitext(f, variables)
         except Unsupported as err:
-            options.append(("none", None, None, None, str(err)))
+            options.append(ValueOption("none", None, None, None, str(err)))
             continue
-        if not recipe.is_const():
-            options.append(("recipe", recipe, None, recipe.value(guide_prices.get), None))
-        elif recipe.const or not wiki_value:
-            # Only game values (a drop table of untradeables at their alchemy value, say).
-            options.append(("fixed", None, recipe.const, recipe.const, None))
+        if recipe.is_const():
+            # Only game values (a drop table of untradeables at their alchemy value, say):
+            # a GE item without an id would have raised.
+            options.append(ValueOption("fixed", None, recipe.const, recipe.const, None))
         else:
-            # Its GE lookups found no ids: the wiki's number is a guide price we can't follow.
-            options.append(("none", None, None, None, "no GE id in %r" % f[:40]))
+            options.append(ValueOption("recipe", recipe, None, recipe.value(guide_prices.get), None))
     if not options:
         return "none", None, None, "formula not found on the page"
     if len(options) > 1:
-        near = [o for o in options if o[3] is not None
-                and abs(o[3] - wiki_value) <= max(2, abs(wiki_value) * 0.25)]
+        near = [o for o in options if o.estimate is not None
+                and abs(o.estimate - wiki_value) <= max(2, abs(wiki_value) * 0.25)]
         if near:
-            options = sorted(near, key=lambda o: abs(o[3] - wiki_value))
-        elif any(o[0] == "none" for o in options):
-            options = [o for o in options if o[0] == "none"]
-    kind, recipe, fixed, _, reason = options[0]
-    return kind, recipe, fixed, reason
+            options = sorted(near, key=lambda o: abs(o.estimate - wiki_value))
+        elif any(o.kind == "none" for o in options):
+            options = [o for o in options if o.kind == "none"]
+    best = options[0]
+    return best.kind, best.recipe, best.fixed, best.reason
 
 
 def matching_single_brace(text, start):
@@ -1594,11 +1666,21 @@ def matching_single_brace(text, start):
     return -1
 
 
-def wiki_page(title, cache_dir, cache_name):
-    url = WIKI_API + "?" + urllib.parse.urlencode({
-        "action": "query", "prop": "revisions", "rvprop": "content", "rvslots": "main",
-        "titles": title, "format": "json", "formatversion": "2"})
+def safe_name(text):
+    """A cache file name for a page title or query."""
+    return re.sub(r"[^\w]+", "_", text.lower())
+
+
+def wiki_page(title, cache_dir, cache_name, redirects=False, missing_ok=False):
+    """A page's wikitext. missing_ok: None for a page that doesn't exist (else it raises)."""
+    query = {"action": "query", "prop": "revisions", "rvprop": "content", "rvslots": "main",
+             "titles": title, "format": "json", "formatversion": "2"}
+    if redirects:
+        query["redirects"] = "1"
+    url = WIKI_API + "?" + urllib.parse.urlencode(query)
     page = json.loads(fetch(url, cache_dir, cache_name))["query"]["pages"][0]
+    if missing_ok and "revisions" not in page:
+        return None
     return page["revisions"][0]["slots"]["main"]["content"]
 
 
@@ -1912,9 +1994,6 @@ def build(cache_dir):
                         recipe = calc.evaluate(e.get("raw_value") or "")
                     except Unsupported as err:
                         unsupported[name] = str(err)
-                    if recipe and recipe.is_const() and not recipe.const and entry["value"]:
-                        unsupported[name] = "no GE id in its formula"
-                        recipe = None
                     if recipe:
                         entry["kind"], entry["recipe"] = "recipe", recipe
                         recipe_stats["recipes"] += 1
@@ -2201,86 +2280,34 @@ def lua_num(n):
     return repr(float(n))  # full precision: drop rates can be tiny
 
 
-def lua_recipe(recipe, weight=None):
-    # { c = constant, z = true when floored at 0, k = { component, amount, ... },
-    #   w = weight (a component's option), geId, amount, geId, amount, ... }
-    parts = []
-    if recipe.const:
-        parts.append("c=%s" % lua_num(recipe.const))
-    if recipe.zero_floor:
-        parts.append("z=true")
-    comps = [(n, a) for n, a in sorted(recipe.comps.items()) if a]
-    if comps:
-        parts.append("k={%s}" % ",".join("%s,%s" % (lua_str(n), lua_num(a)) for n, a in comps))
-    if weight:
-        parts.append("w=%s" % lua_num(weight))
-    for gid, amount in sorted(recipe.terms.items()):
-        if amount:
-            parts += [lua_num(gid), lua_num(amount)]
-    return "{" + ",".join(parts) + "}"
-
-
-def used_components(guides):
-    """The components the written recipes use, with their Choices."""
-    names = set()
-    for g in guides:
-        for e in g["inputs"] + g["outputs"]:
-            if e["kind"] == "recipe":
-                names.update(n for n, a in e["recipe"].comps.items() if a)
-    return {n: Linear.choices[n] for n in sorted(names)}
-
-
-def lua_io(e):
-    # { name, qty, fixedPrice, geId, perHour, recipe, iconId, highAlch }
-    kind = e["kind"]
-    fields = [
-        lua_str(e["name"]), lua_num(e["qty"]),
-        lua_num(e.get("fixed", e["value"])) if kind == "fixed" else "nil",
-        lua_num(e["id"]) if kind == "ge" else "nil",
-        "true" if e["perHour"] else "false",
-        lua_recipe(e["recipe"]) if kind == "recipe" else "nil",
-        lua_num(e["icon"]) if e.get("icon") else "nil",
-        lua_num(e["alch"]) if e.get("alch") else "nil",
-    ]
-    while fields[-1] == "nil":
-        fields.pop()
-    return "{" + ",".join(fields) + "}"
-
-
-def lua_req(r):
-    imp = lua_str(r["imp"])
-    note = (",note=%s" % lua_str(r["note"])) if r.get("note") else ""
-    if r.get("perk"):
-        note += ",perk={species=%s,tier=%d}" % (lua_str(r["perk"]["species"]), r["perk"]["tier"])
-    if r.get("icon"):
-        note += ",icon=%d" % r["icon"]
-    if r.get("iconItem"):
-        note += ",iconItem=%d" % r["iconItem"]
-    if r["t"] == "skill":
-        return "{t=\"skill\",skill=%s,level=%d,imp=%s%s}" % (lua_str(r["skill"]), r["level"], imp, note)
-    if r["t"] == "quest":
-        return "{t=\"quest\",name=%s,id=%s,imp=%s%s}" % (lua_str(r["name"]), lua_num(r["id"]), imp, note)
-    if r["t"] == "item":
-        unlock = ""
-        u = r.get("unlock")
-        if u:
-            unlock = ",unlock={skill=%s,level=%d,quests={%s}%s}" % (
-                lua_str(u["skill"]), u["level"], ",".join(str(q) for q in u["quests"]),
-                (",livid=%d" % u["livid"]) if u["livid"] else "")
-        if r.get("set"):
-            unlock += ",set={%s}" % ",".join("{%d,%s}" % (i, lua_str(n)) for n, i in r["set"])
-        return "{t=\"item\",name=%s,id=%s,num=%s,tradeable=%s,imp=%s%s%s}" % (
-            lua_str(r["name"]), lua_num(r["id"]), lua_num(r["num"]),
-            "true" if r["tradeable"] else "false", imp, unlock, note)
-    return "{t=\"or\",imp=%s,opts={%s}%s}" % (imp, ",".join(lua_req(o) for o in r["opts"]), note)
+def to_lua(value):
+    """A JSON-style value (dict, list, string, number, bool, None) as a Lua literal."""
+    if value is None:
+        return "nil"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return lua_str(value)
+    if isinstance(value, (int, float)):
+        return lua_num(value)
+    if isinstance(value, dict):
+        return "{" + ",".join("%s=%s" % (k, to_lua(v)) for k, v in value.items()) + "}"
+    return "{" + ",".join(to_lua(v) for v in value) + "}"
 
 
 # ---------------------------------------------------------------------------------------
-# The same data as JSON, for guide updates (tools/build_updates.py)
+# The data's shape
 # ---------------------------------------------------------------------------------------
-# Each guide as a plain object, with its strategy text inline, keyed like the plugin's
-# src/updates.lua keys them: page~~name, plus ~~2, ~~3, ... for later guides with the same
-# page and name. src/updates.lua turns these objects back into guides_data's shapes.
+# These *_json functions are the one place that decides what's written for each guide.
+# write_json writes them as they are (guide updates: tools/build_updates.py, read back by
+# src/updates.lua); write_lua renders the same objects as src/guides_data.lua's tables.
+#   recipe  { c = constant, z = floored at 0, k = [component, amount, ...], w = weight
+#            (a component option's trade volume), p = [geId, amount, ...] }
+#   entry   { n = name, q = qty, f = fixedPrice, g = geId, h = perHour, r = recipe,
+#            i = iconId, a = highAlch } (in Lua: positional, in IO_FIELDS order)
+
+IO_FIELDS = ("n", "q", "f", "g", "h", "r", "i", "a")
+
 
 def recipe_json(recipe, weight=None):
     out = {}
@@ -2288,21 +2315,21 @@ def recipe_json(recipe, weight=None):
         out["c"] = recipe.const
     if recipe.zero_floor:
         out["z"] = True
-    comps = []
-    for n, a in sorted(recipe.comps.items()):
-        if a:
-            comps += [n, a]
+    comps = [x for n, a in sorted(recipe.comps.items()) if a for x in (n, a)]
     if comps:
         out["k"] = comps
     if weight:
         out["w"] = weight
-    parts = []
-    for gid, amount in sorted(recipe.terms.items()):
-        if amount:
-            parts += [gid, amount]
+    parts = [x for gid, a in sorted(recipe.terms.items()) if a for x in (gid, a)]
     if parts:
         out["p"] = parts
     return out
+
+
+def component_json(choice):
+    """{ m = method, o = [option recipe, ...] }; only "wavg" options carry their weight."""
+    return {"m": choice.method,
+            "o": [recipe_json(o, w if choice.method == "wavg" else None) for o, w in choice.options]}
 
 
 def io_json(e):
@@ -2355,13 +2382,19 @@ def req_json(r):
 
 
 def guide_json(g):
-    out = {"page": g["page"], "name": g["name"], "category": g["category"],
-           "members": bool(g["members"]), "group": g["group"]}
-    for key in ("sub", "intensity", "recurrence", "minutes", "strategy"):
+    out = {"page": g["page"], "name": g["name"], "category": g["category"]}
+    for key in ("sub", "intensity"):
         if g[key]:
             out[key] = g[key]
+    out["members"] = bool(g["members"])
     if g["kph"] is not None:
         out["kph"] = g["kph"]
+    for key in ("recurrence", "minutes"):
+        if g[key]:
+            out[key] = g[key]
+    out["group"] = g["group"]
+    if g["strategy"]:
+        out["strategy"] = g["strategy"]
     if g["boss"]:
         out["boss"] = g["boss"]["page"]
         if g["boss"]["intro"]:
@@ -2373,7 +2406,8 @@ def guide_json(g):
 
 
 def guide_keys(guides):
-    """Each guide's update key, in order (see above)."""
+    """Each guide's update key, in order: page~~name, plus ~~2, ~~3, ... for later guides with
+    the same page and name (src/updates.lua's guideKeys works them out the same way)."""
     seen, keys = {}, []
     for g in guides:
         base = g["page"] + "~~" + g["name"]
@@ -2382,20 +2416,71 @@ def guide_keys(guides):
     return keys
 
 
+def used_components(guides):
+    """The components the written recipes use, with their Choices, and the components those
+    components' options use in turn."""
+    names = set()
+    todo = [e["recipe"] for g in guides for e in g["inputs"] + g["outputs"] if e["kind"] == "recipe"]
+    while todo:
+        for n, a in todo.pop().comps.items():
+            if a and n not in names:
+                names.add(n)
+                todo.extend(option for option, _ in Linear.choices[n].options)
+    return {n: Linear.choices[n] for n in sorted(names)}
+
+
+def dumps(obj):
+    """JSON as the data and its updates are written (build_updates.py compares this text)."""
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def write_json(guides, limits, slots, components, path):
+    keys = guide_keys(guides)
     data = {
-        "guides": dict(zip(guide_keys(guides), (guide_json(g) for g in guides))),
-        "order": guide_keys(guides),
-        "components": {n: {"m": c.method, "o": [recipe_json(o, w if c.method == "wavg" else None)
-                                                 for o, w in c.options]}
-                       for n, c in components.items()},
+        "guides": dict(zip(keys, (guide_json(g) for g in guides))),
+        "order": keys,
+        "components": {n: component_json(c) for n, c in components.items()},
         "limits": {str(k): v for k, v in sorted(limits.items())},
         "slots": {str(k): v for k, v in sorted(slots.items())},
     }
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(data, f, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        f.write(dumps(data))
     print("Wrote %s (%d KB)" % (os.path.normpath(path), os.path.getsize(path) // 1024))
+
+
+# Lua: the same objects, recipes with their GE pairs as the array part and entries positional.
+
+def lua_recipe(r):
+    parts = ["%s=%s" % (k, to_lua(r[k])) for k in ("c", "z", "k", "w") if k in r]
+    return "{" + ",".join(parts + [lua_num(x) for x in r.get("p", [])]) + "}"
+
+
+def lua_io(e):
+    fields = []
+    for key in IO_FIELDS:
+        value = e.get(key)
+        if key == "h":
+            fields.append("true" if value else "false")
+        elif key == "r":
+            fields.append(lua_recipe(value) if value else "nil")
+        else:
+            fields.append(to_lua(value))
+    while fields[-1] == "nil":
+        fields.pop()
+    return "{" + ",".join(fields) + "}"
+
+
+def lua_guide(g, text_index):
+    fields = []
+    for key, value in g.items():
+        if key in ("strategy", "bossIntro"):
+            fields.append("%s=%d" % (key, text_index[value]))
+        elif key in ("inputs", "outputs"):
+            fields.append("%s={%s}" % (key, ",".join(lua_io(e) for e in value)))
+        else:
+            fields.append("%s=%s" % (key, to_lua(value)))
+    return "{" + ",".join(fields) + "}"
 
 
 def write_lua(guides, limits, slots, components, path):
@@ -2408,7 +2493,7 @@ def write_lua(guides, limits, slots, components, path):
         "-- inputs/outputs entries: { name, qty, fixedPrice, geId, perHour, recipe, iconId, highAlch }",
         "--   qty is per kill/action when the guide has kph and perHour is false, else per hour",
         "--   (per run for recurring guides). Priced by one of: geId (its live GE price);",
-        "--   recipe { c = constant, z = floored at 0, geId, amount, ... } (live prices of its",
+        "--   recipe { c = constant, z = floored at 0, k, geId, amount, ... } (live prices of its",
         "--   parts, from the wiki's formula); fixedPrice (coins, or a number or game value",
         "--   like an alchemy price that the guide set; never a GE guide price). With",
         "--   none of them, or no live price for its geId, highAlch (its high alchemy value)",
@@ -2435,41 +2520,14 @@ def write_lua(guides, limits, slots, components, path):
     lines.append("-- Invention components the recipes use: each item to disassemble, as its price per component.")
     lines.append("components = {")
     for name, choice in components.items():
-        lines.append("[%s]={m=%s,%s}," % (lua_str(name), lua_str(choice.method),
-                                          ",".join(lua_recipe(o, w if choice.method == "wavg" else None)
-                                                   for o, w in choice.options)))
+        c = component_json(choice)
+        lines.append("[%s]={m=%s,%s}," % (lua_str(name), lua_str(c["m"]), ",".join(lua_recipe(o) for o in c["o"])))
     lines.append("},")
     lines.append("strategies = {")
     lines.extend(lua_str(t) + "," for t in texts)
     lines += ["},", "guides = {"]
     for g in guides:
-        fields = [
-            "page=%s" % lua_str(g["page"]),
-            "name=%s" % lua_str(g["name"]),
-            "category=%s" % lua_str(g["category"]),
-        ]
-        if g["sub"]:
-            fields.append("sub=%s" % lua_str(g["sub"]))
-        if g["intensity"]:
-            fields.append("intensity=%s" % lua_str(g["intensity"]))
-        fields.append("members=%s" % ("true" if g["members"] else "false"))
-        if g["kph"] is not None:
-            fields.append("kph=%s" % lua_num(g["kph"]))
-        if g["recurrence"]:
-            fields.append("recurrence=%s" % lua_str(g["recurrence"]))
-        if g["minutes"]:
-            fields.append("minutes=%s" % lua_num(g["minutes"]))
-        fields.append("group=%s" % lua_str(g["group"]))
-        if g["strategy"]:
-            fields.append("strategy=%d" % index[g["strategy"]])
-        if g["boss"]:
-            fields.append("boss=%s" % lua_str(g["boss"]["page"]))
-            if g["boss"]["intro"]:
-                fields.append("bossIntro=%d" % index[g["boss"]["intro"]])
-        fields.append("inputs={%s}" % ",".join(lua_io(e) for e in g["inputs"]))
-        fields.append("outputs={%s}" % ",".join(lua_io(e) for e in g["outputs"]))
-        fields.append("reqs={%s}" % ",".join(lua_req(r) for r in g["reqs"]))
-        lines.append("{" + ",".join(fields) + "},")
+        lines.append(lua_guide(guide_json(g), index) + ",")
     lines += ["},", "}", ""]
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:

@@ -25,14 +25,12 @@ import json
 import os
 import sys
 
+from build_data import dumps  # the same JSON text as the bases, so unchanged data compares equal
+
 FORMAT = 1
 # A build with fewer guides than this share of a base's is taken for a failed download (the
 # wiki down, a bucket query cut short), not the wiki dropping guides: nothing is written.
 MIN_SHARE = 0.8
-
-
-def dumps(obj):
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def changed_entries(base, current):
