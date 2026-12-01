@@ -1,0 +1,38 @@
+name: Update guides
+
+# Every Monday: rebuild the guides from the RuneScape Wiki and publish, for each released
+# Money Guide version in bases/, what changed since that version shipped (updates/).
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: update-guides
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the guides from the wiki
+        run: python tools/build_data.py --out "$RUNNER_TEMP/guides_data.lua" --json-out "$RUNNER_TEMP/current.json"
+      - name: Work out each version's update
+        run: python tools/build_updates.py "$RUNNER_TEMP/current.json" bases updates
+      - name: Publish
+        run: |
+          if git diff --quiet -- updates; then
+            echo "Nothing changed."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add updates
+          git commit -m "Guide update $(date -u +%Y-%m-%d)"
+          git push
