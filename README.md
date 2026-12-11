@@ -12,7 +12,7 @@ The files are plain data (JSON lines). The plugin only reads them; nothing here 
 | `updates/<version>.jsonl` | What a fresh build changes for that version: new and changed guides, removed guides, invention components, buy limits, equipment slots. This is what the plugin fetches. |
 | `tools/build_data.py` | Builds the guides from the wiki. It's a copy of Money Guide's generator. |
 | `tools/build_updates.py` | Compares a fresh build with each base and writes `updates/`. |
-| `.github/workflows/update-guides.yml` | Runs both every Monday, and on demand from the Actions tab, then commits `updates/` if anything changed. |
+| `.github/workflows/update-guides.yml` | Runs both every Tuesday, and on demand from the Actions tab, then commits `updates/` if anything changed. |
 
 ## Releasing a new plugin version
 
@@ -20,7 +20,7 @@ The files are plain data (JSON lines). The plugin only reads them; nothing here 
    `python tools/build_data.py --json-out bases/<version>.json`
    Ship the `guides_data.lua` from that run in the plugin.
 2. Add `bases/<version>.json` here.
-3. Run the workflow once, or wait for Monday, to create `updates/<version>.jsonl`.
+3. Run the workflow once, or wait for Tuesday, to create `updates/<version>.jsonl`.
 
 A version's base can be deleted once nobody runs that version.
 

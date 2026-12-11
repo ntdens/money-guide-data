@@ -1,10 +1,10 @@
 name: Update guides
 
-# Every Monday: rebuild the guides from the RuneScape Wiki and publish, for each released
+# Every Tuesday: rebuild the guides from the RuneScape Wiki and publish, for each released
 # Money Guide version in bases/, what changed since that version shipped (updates/).
 on:
   schedule:
-    - cron: "17 6 * * 1"
+    - cron: "17 6 * * 2"
   workflow_dispatch:
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
         run: python tools/build_updates.py "$RUNNER_TEMP/current.json" bases updates
       - name: Publish
         run: |
-          if git diff --quiet -- updates; then
+          if [ -z "$(git status --porcelain -- updates)" ]; then
             echo "Nothing changed."
             exit 0
           fi
